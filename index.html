@@ -2757,6 +2757,128 @@ async function shareLink(url, title, text, toastMsg) {
   copyText(url, toastMsg || 'تم نسخ الرابط للمشاركة ✓');
 }
 
+
+function isOldImgbbUrl(u) {
+  const s = String(u || '').trim().toLowerCase();
+  return /^https?:\/\/([^/]+\.)?(ibb\.co|imgbb\.com)\//i.test(s);
+}
+async function fetchImageAsBlobForMigration(url) {
+  try {
+    const res = await fetch(url, { mode: 'cors', cache: 'force-cache' });
+    if (res.ok) {
+      const b = await res.blob();
+      if (b && b.size > 0 && /^image\//i.test(b.type || 'image/jpeg')) return b;
+    }
+  } catch (e) {}
+  return await new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const timer = setTimeout(() => reject(new Error('timeout')), 15000);
+    img.onload = () => {
+      clearTimeout(timer);
+      try {
+        const cv = document.createElement('canvas');
+        cv.width = img.naturalWidth || img.width;
+        cv.height = img.naturalHeight || img.height;
+        const ctx = cv.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        cv.toBlob(blob => {
+          if (blob && blob.size > 0) resolve(blob);
+          else reject(new Error('empty_blob'));
+        }, 'image/jpeg', 0.92);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    img.onerror = () => { clearTimeout(timer); reject(new Error('img_error')); };
+    img.src = url + (url.includes('?') ? '&' : '?') + '_mig=' + Date.now();
+  });
+}
+async function uploadBlobToSupabase(blob) {
+  if (!(SUPABASE_URL && SUPABASE_KEY && SUPABASE_BUCKET)) throw new Error('supabase_not_configured');
+  const mime = (blob.type && /^image\//i.test(blob.type)) ? blob.type.toLowerCase() : 'image/jpeg';
+  const ext = mime.includes('png') ? 'png' : (mime.includes('webp') ? 'webp' : (mime.includes('gif') ? 'gif' : 'jpg'));
+  const fname = `mig_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  const base = SUPABASE_URL.replace(/\/+$/, '');
+  const headers = {
+    apikey: SUPABASE_KEY,
+    'Content-Type': mime,
+    'x-upsert': 'true'
+  };
+  if (SUPABASE_KEY.startsWith('eyJ')) headers.Authorization = 'Bearer ' + SUPABASE_KEY;
+  const res = await fetch(`${base}/storage/v1/object/${encodeURIComponent(SUPABASE_BUCKET)}/${encodeURIComponent(fname)}`, {
+    method: 'POST',
+    headers,
+    body: blob
+  });
+  if (!res.ok) throw new Error('supabase_' + res.status);
+  return `${base}/storage/v1/object/public/${encodeURIComponent(SUPABASE_BUCKET)}/${encodeURIComponent(fname)}`;
+}
+let _migRunning = false;
+async function migrateOldImagesToSupabase(statusEl, btnEl) {
+  if (_migRunning) return;
+  if (!admin) return toast('هاي الأداة للمؤسس فقط');
+  if (!(SUPABASE_URL && SUPABASE_KEY && SUPABASE_BUCKET)) return toast('إعدادات Supabase غير مكتملة');
+  const targets = D.listings.filter(l => Array.isArray(l.media) && l.media.some(m => m && !m.v && isOldImgbbUrl(m.u)));
+  const totalImgs = targets.reduce((sum, l) => sum + l.media.filter(m => m && !m.v && isOldImgbbUrl(m.u)).length, 0);
+  if (!totalImgs) {
+    if (statusEl) statusEl.textContent = '✅ ممتاز! ماكو أي صور قديمة على ImgBB — كل الصور صارت على السيرفر الجديد أو جاهزة.';
+    return toast('ماكو صور قديمة تحتاج نقل ✓');
+  }
+  if (!confirm(`تم العثور على ${totalImgs} صورة قديمة (في ${targets.length} إعلان) على ImgBB.\n\nتأكد إنك مشغّل الـ VPN هسه حتى يگدر المتصفح يحمّلها وينقلها إلى Supabase بدون تنزيل أو تعديل يدوي.\n\nتبدي النقل الآن؟`)) return;
+  _migRunning = true;
+  if (btnEl) { btnEl.disabled = true; btnEl.textContent = '⏳ جاري النقل إلى Supabase...'; }
+  let doneImgs = 0, okImgs = 0, failImgs = 0, updatedAds = 0;
+  const urlCache = new Map();
+  const updateStatus = (extra) => {
+    if (statusEl) statusEl.textContent = `جاري النقل: ${doneImgs} / ${totalImgs} | نجحت: ${okImgs} | فشلت: ${failImgs}${extra ? ' — ' + extra : ''}`;
+  };
+  updateStatus();
+  try {
+    for (const l of targets) {
+      let changed = false;
+      const nextMedia = [];
+      for (const m of l.media) {
+        if (m && !m.v && isOldImgbbUrl(m.u)) {
+          try {
+            let newUrl = urlCache.get(m.u);
+            if (!newUrl) {
+              const blob = await fetchImageAsBlobForMigration(m.u);
+              newUrl = await uploadBlobToSupabase(blob);
+              urlCache.set(m.u, newUrl);
+            }
+            nextMedia.push({ ...m, u: newUrl });
+            okImgs++;
+            changed = true;
+          } catch (err) {
+            console.warn('Migration failed for', m.u, err);
+            nextMedia.push(m);
+            failImgs++;
+          }
+          doneImgs++;
+          updateStatus(l.title ? l.title.slice(0, 24) : '');
+        } else {
+          nextMedia.push(m);
+        }
+      }
+      if (changed) {
+        const { id: _lid, ...rest } = l;
+        await st.set('listings', l.id, { ...rest, media: nextMedia });
+        updatedAds++;
+      }
+    }
+    if (statusEl) statusEl.textContent = `✅ اكتمل! تم نقل ${okImgs} صورة في ${updatedAds} إعلان إلى Supabase${failImgs ? ' | فشل ' + failImgs + ' صورة (جرّب تعيد الضغط بعد تفعيل VPN)' : ' — بدون أي خطأ!'}`;
+    toast(`تم نقل ${okImgs} صورة إلى Supabase ✓`);
+    render();
+  } catch (e) {
+    console.error('Migration error:', e);
+    if (statusEl) statusEl.textContent = '⚠️ صار خطأ أثناء النقل: ' + (e && e.message ? e.message : e);
+  } finally {
+    _migRunning = false;
+    if (btnEl) { btnEl.disabled = false; btnEl.textContent = '🔄 نقل جميع الصور القديمة إلى Supabase'; }
+  }
+}
+
 async function uploadImageCloud(dataUrl) {
   if (!dataUrl || !dataUrl.startsWith('data:image/')) return dataUrl;
   if (SUPABASE_URL && SUPABASE_KEY && SUPABASE_BUCKET) {
@@ -4603,6 +4725,24 @@ function adminV() {
           }
         }, '💾 حفظ جميع الإعدادات')
       ),
+      (() => {
+        const oldAds = D.listings.filter(l => Array.isArray(l.media) && l.media.some(m => m && !m.v && isOldImgbbUrl(m.u)));
+        const oldCnt = oldAds.reduce((sum, l) => sum + l.media.filter(m => m && !m.v && isOldImgbbUrl(m.u)).length, 0);
+        const statusEl = h('div', { cls: 'mu', style: 'margin-top:8px;font-size:12px;line-height:1.6' },
+          oldCnt > 0 ? `تم العثور على ${oldCnt} صورة قديمة في ${oldAds.length} إعلان بعدهي على ImgBB.` : '✅ كل الصور حالياً على السيرفر الجديد (ماكو صور ImgBB قديمة).'
+        );
+        const btnEl = h('button', {
+          cls: 'btn b',
+          style: 'width:100%;margin-top:8px',
+          on: { click: () => migrateOldImagesToSupabase(statusEl, btnEl) }
+        }, '🔄 نقل جميع الصور القديمة إلى Supabase');
+        return h('div', { cls: 'card', style: 'margin:10px 0;border:1.5px solid var(--pr);background:linear-gradient(135deg,rgba(14,165,233,.06),rgba(16,185,129,.05))' },
+          h('b', { style: 'display:block;margin-bottom:4px' }, '🔄 نقل صور ImgBB القديمة إلى Supabase (ضغطة واحدة)'),
+          h('div', { cls: 'mu', style: 'font-size:12px;line-height:1.6' }, 'شغّل الـ VPN على جهازك قبل ما تضغط الزر حتى يقدر المتصفح يقرأ الصور القديمة، وراح يحفظهن مباشرة على Supabase ويحدّث الإعلانات تلقائياً بدون تنزيل أو تعديل يدوي.'),
+          btnEl,
+          statusEl
+        );
+      })(),
       h('b', { style: 'display:block;margin:8px 0 4px' }, 'قائمة المسجلين:'),
       D.accounts.map(a => {
         const m = merch(a.id);
@@ -5720,7 +5860,7 @@ function render(keepFocus = 0) {
   if (ch) ch.scrollTop = ch.scrollHeight;
 }
 
-const APP_VER = '39';
+const APP_VER = '40';
 (function checkPwaUpdate() {
   let _reloading = false;
   const safeReload = (newVer) => {
